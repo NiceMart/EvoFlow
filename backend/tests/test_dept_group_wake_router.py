@@ -78,6 +78,18 @@ class DeptGroupWakeRouterTest(unittest.TestCase):
         ).json()["jobs"]
         self.assertEqual(len(jobs), 1, "同一 job_id 重复 enqueue 必须只有一行")
 
+    def test_enqueue_updates_goal_while_still_queued(self) -> None:
+        """前端把后到的点名拼进同一 job 后会再 recordEnqueue，须刷新 goal。"""
+        r1 = self._enqueue(goal="先改封面")
+        self.assertEqual(r1.status_code, 200, r1.text)
+        r2 = self._enqueue(goal="先改封面\n\n——\n\n再补旁白")
+        self.assertEqual(r2.status_code, 200, r2.text)
+        jobs = self.client.get(
+            "/api/dept-groups/wake-jobs/pending", params={"dept_id": "d1"}
+        ).json()["jobs"]
+        self.assertEqual(len(jobs), 1)
+        self.assertIn("再补旁白", jobs[0]["goal"])
+
     # ── 2. 落终态 ────────────────────────────────────────────────────
     def test_status_route_finishes_job(self) -> None:
         self._enqueue()
@@ -106,6 +118,19 @@ class DeptGroupWakeRouterTest(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(r.json()["job"]["status"], "queued")
+
+    def test_status_queued_without_requeue_does_not_demote_claimed(self) -> None:
+        """恢复入队会旁路抄送 status=queued；不得拆掉 claim 认领锁。"""
+        from evoflow.persistence.dept_group_wake_repositories import claim_next, get_wake_job
+
+        self._enqueue()
+        claim_next(dept_id="d1", agent_code="a", owner="evopanel")
+        r = self.client.post(
+            "/api/dept-groups/wake-jobs/status",
+            json={"job_id": "wake-a-1-1000", "status": "queued"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(get_wake_job("wake-a-1-1000")["status"], "running")
 
     # ── 4. §核心接线：pending 读路径必须回收死任务 ────────────────────
     def test_pending_reclaims_stale_running(self) -> None:

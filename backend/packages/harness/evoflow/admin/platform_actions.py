@@ -105,20 +105,25 @@ DOMAIN_GUIDES: dict[str, dict[str, str]] = {
         "title": "智能体员工岗位",
         "when": (
             "看名册汇总/跨岗看板/单岗近况（org_status、board_overview、brief）、"
-            "列部门目录（departments）、"
+            "列/建/改名/删部门、设成员与负责人（departments / create_department / "
+            "rename_department / delete_department / set_department_members / set_department_head）、"
             "雇佣/暂停/恢复/唤醒/派新活/删除员工、改心跳、看工作日志、迁移旧事项到 Task、"
             "为岗位扫码绑飞书/企微（绑定本岗 AI 员工）时；新建优先 capability_pack=duty。"
-            "新目标用 employees.dispatch；已有 Task / 卡住用 employees.wake；"
-            "要跟岗对话用 employees.chat_send，看近几条用 employees.messages；"
+            "日常对话/续聊/追问用 employees.chat_send（默认可多轮同线程）；"
+            "仅新工单用 employees.dispatch；已有 Task 催办用 employees.wake；"
+            "看近几条用 employees.messages；"
             "create/hire 后读 assistant_guide.say_to_user 告诉用户怎么用；"
             "绑渠道用 employees.bind_channel_*（不是 channels.registration_*）"
         ),
-        "not": "改角色模板用 agents；开可执行工单用 tasks / items.dispatch；禁止 tools:null 灌全表；全局主机器人用 channels",
+        "not": "改角色模板用 agents；开可执行工单用 tasks / items.dispatch；禁止 tools:null 灌全表；全局主机器人用 channels；部门群聊开合/@兜底是面板行为不是 platform",
     },
     "tasks": {
         "title": "协作任务台账（行政视角）",
         "when": "从行政侧列/查/建/改进度与状态/清理噪音或僵尸任务时",
-        "not": ("值班过程中开单/带 handlers 结案也可优先用专用工具 tasks；用户备忘录用 items；对话 checklist 用 todo"),
+        "not": (
+            "跟员工闲聊/追问/多轮对齐不要建 Task，用 employees.chat_send；"
+            "值班过程中开单/带 handlers 结案也可优先用专用工具 tasks；用户备忘录用 items；对话 checklist 用 todo"
+        ),
     },
     "items": {
         "title": "用户事项/备忘",
@@ -154,7 +159,7 @@ DOMAIN_GUIDES: dict[str, dict[str, str]] = {
         "title": "IM 渠道",
         "when": (
             "查看/配置/启停飞书·企微·钉钉·微信渠道，扫码注册，查推送目标；"
-            "在 IM 会话里主动推文本/图片/文件回用户通道用 channels.send_message"
+            "往 IM 或部门群推文本/图片/文件用 channels.send_message（部门群当通道，传 dept_id 或在群 sticky 会话里调）"
             "（自动走当前会话来源，无需自选机器人）"
         ),
         "not": "不是模型/联网搜索（用 settings）；不是定时推送任务本身（用 automation）；Panel 内跟岗对话用 employees.chat_send",
@@ -854,6 +859,45 @@ def _build_registry() -> dict[str, PlatformAction]:
             "把自我进化BOT设为EvoFlow研发部负责人",
             "清空研发部负责人",
         ),
+        # 【self-evolution-bot · 2026-11-27】部门 CRUD / 成员名册此前只有 Panel HTTP，CLI/platform 缺写口。
+        _A(
+            "employees.create_department",
+            "employees",
+            "新建部门目录条目（不自动加人；加人用 set_department_members）",
+            "write",
+            "name, avatar?, sort_order?",
+            H.employees_create_department,
+            "新建一个叫内容运营的部门",
+            "创建部门研发二组",
+        ),
+        _A(
+            "employees.rename_department",
+            "employees",
+            "重命名部门（同步成员 role.department 标签）",
+            "write",
+            "dept_id/name（定位）, new_name（或与 dept_id 同传 name）",
+            H.employees_rename_department,
+            "把研发部改名为产品研发部",
+        ),
+        _A(
+            "employees.delete_department",
+            "employees",
+            "删除部门目录；默认清空成员 department 标签（keep_members=true 则保留标签）",
+            "destructive",
+            "dept_id/name, keep_members?",
+            H.employees_delete_department,
+            "删除内容运营这个空部门",
+        ),
+        _A(
+            "employees.set_department_members",
+            "employees",
+            "覆盖设置部门成员名册（不在列表里的原成员移出本部门；负责人不在名册则清空）",
+            "write",
+            "dept_id/name, members（agent_code 列表或逗号串）",
+            H.employees_set_department_members,
+            "把甲乙丙三人设为研发部成员",
+            "清空某部门成员",
+        ),
         _A(
             "employees.org_status",
             "employees",
@@ -916,7 +960,8 @@ def _build_registry() -> dict[str, PlatformAction]:
         _A(
             "employees.chat_send",
             "employees",
-            "打开/续聊员工对话：发一条消息并拉开右栏对话页（可多次调用续聊）。"
+            "默认跟员工说话、追问、多轮续聊（同线程可多次调用）；不要为此建 Task。"
+            "发一条消息并拉开右栏对话页。"
             "默认 deliver=auto：面板在就由面板自己 chatSend（live SSE 逐字流），"
             "面板不在才回落后台 wake",
             "write",
@@ -925,6 +970,7 @@ def _build_registry() -> dict[str, PlatformAction]:
             H.employees_chat_send,
             "跟拆解岗说：先列三步计划",
             "继续问文案助手刚才那个标题再短一点",
+            "跟小李聊一下方案里第二段怎么改",
         ),
         _A(
             "employees.messages",
@@ -966,22 +1012,24 @@ def _build_registry() -> dict[str, PlatformAction]:
         _A(
             "employees.dispatch",
             "employees",
-            "把新目标派给指定员工（后台值班轮；小V/前台 source=xiaomi）",
+            "把**可验收的新工单目标**派给指定员工（后台值班轮；小V/前台 source=xiaomi）。"
+            "闲聊/追问/改一句措辞请用 employees.chat_send，不要 dispatch",
             "write",
             "agent_code/role_name, goal, description?, source?, from_agent?, task_id?, priority?",
             H.employees_dispatch,
-            "派给拆解岗：把这份需求拆成子任务",
-            "让文案助手写个标题",
+            "派给拆解岗：把这份需求拆成子任务并回写验收清单",
+            "派给前端：本周把登录页 P0 缺陷清零并回写验收说明",
         ),
         _A(
             "employees.wake",
             "employees",
-            "唤醒员工（按 agent_code 或 role_name；可带 goal/task）",
+            "催办/续跑**已有** Task（优先带 task_id）。"
+            "跟员工说话请用 employees.chat_send，不要用 wake 冒充对话",
             "write",
             "target/agent_code/role_name, goal?, task_id?, from_agent?, priority?, resume_round?, fresh_round?",
             H.employees_wake,
-            "叫醒拆解岗处理一下",
-            "@文案助手 帮我写个标题",
+            "叫醒拆解岗继续推进 task_id=…（卡在 40%）",
+            "催一下前端那张未结登录页缺陷单",
         ),
         _A(
             "employees.migrate",
@@ -1405,11 +1453,12 @@ def _build_registry() -> dict[str, PlatformAction]:
         _A(
             "channels.send_message",
             "channels",
-            "向当前会话的 IM 来源通道推送文本/图片/文件（自动沿用进线机器人，无需自选）",
+            "向当前会话通道推送文本/图片/文件：IM 进线走飞书/微信等；部门群 sticky 或传 dept_id 则投到部门群时间线（群=通道）",
             "write",
-            "text?, paths?/files?/image_url?/file_path?, title?, confirm=true",
+            "text?, paths?/files?/image_url?/file_path?, title?, dept_id?/target?=dept_group?, confirm=true",
             H.channels_send_message,
-            "把这张图发回飞书",
+            "把这张图发到部门群",
+            "把成品发回飞书",
         ),
         _A(
             "channels.registration_begin",

@@ -640,3 +640,7 @@ skills/public/platform-runtime/node_modules/
 
 # Local voice TTS fix scratch logs (never ship)
 .tmp_voice_tts_fix/
+
+# Local AIGC craft drafts (not product source)
+backend/craft/
+

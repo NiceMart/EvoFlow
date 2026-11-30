@@ -10,7 +10,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
 } from 'react'
-import { Loader2, Pencil, Send, Square, Volume2, VolumeX, X } from 'lucide-react'
+import { Check, Copy, Loader2, Pencil, Send, Square, Volume2, VolumeX, X } from 'lucide-react'
 import { api, getGatewayBaseUrl, gatewayProxy } from '../../lib/tauri-api.js'
 import {
   ensureMeReady,
@@ -31,13 +31,21 @@ import {
   withDeptGroupSteward,
 } from '../lib/dept-group-steward.js'
 import {
+  loadDeptGroupWakePrefs,
+  saveDeptGroupWakePrefs,
+  subscribeDeptGroupWakePrefs,
+  type DeptGroupWakePrefs,
+} from '../lib/dept-group-prefs.js'
+import {
   extractMentionGoal,
   findMentionSpans,
+  hasUnresolvedAtMentions,
   parseMentions,
   stripLeadingMentions,
 } from '../lib/dept-group-mentions.js'
 import {
   DeptGroupWakeQueue,
+  collapseWakeJobsForRail,
   isWakeBusyError,
   type WakeJobSnapshot,
 } from '../lib/dept-group-wake-queue.js'
@@ -49,6 +57,8 @@ import {
 } from '../lib/dept-group-audit.js'
 import {
   deptGroupWakeChainKey,
+  canNestFurther,
+  headCatcherNestDepth,
   shouldAutoNestWake,
 } from '../lib/dept-group-nest-policy.js'
 // 【self-evolution-bot · 2026-11-20 · 第88轮 · 模型:deepseek-v4.1-flash-1017】
@@ -58,22 +68,28 @@ import { DeptGroupWakePersist } from '../lib/dept-group-wake-persist.js'
 import {
   mergeWakeJobSnapshots,
   resolveMentionDispatchStatus,
+  wakeStatusLabel,
 } from '../lib/dept-group-dispatch-status.js'
 import {
   clearDeptGroupLiveMap,
   DEPT_GROUP_INSERT_MENTION_EVENT,
   deptMemberLiveLabel,
   getDeptMemberLivePhase,
+  setDeptGroupLiveActivity,
   setDeptGroupLiveMap,
   type DeptGroupInsertMentionDetail,
+  type DeptGroupLiveActivityMap,
   type DeptGroupLiveMap,
 } from '../lib/dept-group-live.js'
 import { logDeptGroupWake } from '../lib/dept-group-wake-log.js'
 import {
+  dedupeMirroredReplies,
   finalizeDeptGroupMessage,
+  loadDeptGroupMessages,
   migrateLocalDeptChatIfNeeded,
   upsertDeptGroupMessage,
   workSessionKeyForSpeaker,
+  type DeptGroupAttachment,
   type DeptGroupTimelineMsg,
 } from '../lib/dept-group-transcript.js'
 // 【self-evolution-bot · 2026-11-20 · 第88轮 · 模型:deepseek-v4.1-flash-1017】
@@ -116,6 +132,8 @@ export type GroupChatMsg = {
   error?: boolean
   workSessionKey?: string
   wakeJobId?: string
+  /** channels.send_message 等投到群的附件 */
+  attachments?: DeptGroupAttachment[]
 }
 
 function oneLineLiveTool(raw: string | undefined, max = 72): string {
@@ -123,7 +141,224 @@ function oneLineLiveTool(raw: string | undefined, max = 72): string {
     .replace(/\s+/g, ' ')
     .trim()
   if (!t) return ''
+  // 排队态只挂摘要轨，不进气泡
+  if (/^排队/.test(t)) return ''
   return t.length > max ? `${t.slice(0, max)}…` : t
+}
+
+/** 流式正文过长时只留最新一段，前面用 … */
+function streamingTextPreview(raw: string | undefined, max = 320): string {
+  const t = String(raw || '')
+    .replace(/\r\n/g, '\n')
+    .trim()
+  if (!t) return ''
+  if (t.length <= max) return t
+  const tail = t.slice(-max)
+  const cut = tail.indexOf('\n')
+  const body = cut >= 0 && cut < 48 ? tail.slice(cut + 1) : tail
+  return `…${body}`
+}
+
+function streamingBubbleContent(msg: {
+  text?: string
+  liveTool?: string
+}): { kind: 'text' | 'tool' | 'pending'; text: string } {
+  const body = streamingTextPreview(msg.text)
+  if (body) return { kind: 'text', text: body }
+  const tool = oneLineLiveTool(msg.liveTool)
+  if (tool && !/^回复中/.test(tool) && !/^正在输出/.test(tool)) {
+    return { kind: 'tool', text: tool }
+  }
+  // 气泡内只留一处弱提示；名字旁 / 实时行不再叠「回复中」
+  return { kind: 'pending', text: '…' }
+}
+
+/** 仅真实工具活动才挂气泡下实时行；避免与正文/右栏再叠「回复中」 */
+function streamingToolLiveLine(msg: { liveTool?: string }): string {
+  const tool = oneLineLiveTool(msg.liveTool)
+  if (!tool || /^回复中/.test(tool) || /^正在输出/.test(tool)) return ''
+  return tool
+}
+
+function looksLikeAgentCode(name: string, code = ''): boolean {
+  const n = String(name || '').trim()
+  const c = String(code || '').trim()
+  if (!n) return true
+  if (c && n.toLowerCase() === c.toLowerCase()) return true
+  if (/[\u4e00-\u9fff]/.test(n)) return false
+  return /^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$/.test(n)
+}
+
+function resolveMsgAgentName(
+  msg: { agentCode?: string; agentName?: string },
+  roster: HomeCmdPerson[],
+): string {
+  const code = String(msg.agentCode || '').trim()
+  const raw = String(msg.agentName || '').trim()
+  const fromRoster = roster.find((m) => m.agent_code === code)
+  const rosterName = String(fromRoster?.role_name || '').trim()
+  if (rosterName) return rosterName
+  if (raw && !looksLikeAgentCode(raw, code)) return raw
+  return raw || code || '成员'
+}
+
+function isImageAttachment(att: DeptGroupAttachment): boolean {
+  const kind = String(att.kind || '').toLowerCase()
+  if (kind === 'image') return true
+  const path = String(att.path || '').toLowerCase()
+  return /\.(png|jpe?g|gif|webp|bmp|svg)(\?|$)/i.test(path)
+}
+
+function openDeptGroupAttachment(
+  att: DeptGroupAttachment,
+  opts?: { sessionKey?: string },
+) {
+  const path = String(att.path || '').trim()
+  if (!path) return
+  const name =
+    String(att.name || '').trim() || path.split(/[/\\]/).pop() || '附件'
+  const sk = opts?.sessionKey
+  // 远程/data 图：右栏截图预览；本地路径：与主对话同一套文件右栏
+  if (/^https?:\/\//i.test(path) || path.startsWith('data:')) {
+    if (isImageAttachment(att)) {
+      void import('../../lib/right-stage/open-right-stage-screenshot.js')
+        .then((m) => {
+          m.showRightStageScreenshot(path, {
+            sessionKey: sk,
+            title: name,
+            layout: 'wide',
+          })
+        })
+        .catch((err) => {
+          console.warn('[dept-group] open remote image failed', path, err)
+          toast('无法在右侧打开该图片', 'error')
+        })
+      return
+    }
+    toast('该链接请在产物路径中打开', 'info')
+    return
+  }
+  void import('../../lib/right-stage/open-right-stage-file.js')
+    .then((m) => {
+      m.showRightStageFromFileLink(
+        { path, label: name },
+        { sessionKey: sk, layout: 'wide' },
+      )
+    })
+    .catch((err) => {
+      console.warn('[dept-group] open attachment failed', path, err)
+      toast('无法在右侧打开该文件', 'error')
+    })
+}
+
+function DeptGroupAttachmentBlock({
+  attachments,
+  sessionKey,
+}: {
+  attachments?: DeptGroupAttachment[]
+  sessionKey?: string
+}) {
+  const list = Array.isArray(attachments) ? attachments.filter((a) => a?.path) : []
+  const [urls, setUrls] = useState<Record<string, string>>({})
+  useEffect(() => {
+    let cancelled = false
+    ;(async () => {
+      try {
+        const base = String((await getGatewayBaseUrl()) || '').replace(/\/+$/, '')
+        if (!base || cancelled) return
+        const next: Record<string, string> = {}
+        for (const a of list) {
+          const p = String(a.path || '').trim()
+          if (!p) continue
+          if (/^https?:\/\//i.test(p) || p.startsWith('data:')) {
+            next[p] = p
+            continue
+          }
+          // 缩略图仍走 serve-file；点击打开右栏，不跳浏览器
+          next[p] = `${base}/api/workspaces/serve-file?path=${encodeURIComponent(p)}`
+        }
+        if (!cancelled) setUrls(next)
+      } catch {
+        /* preview optional */
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [list.map((a) => a.path).join('|')])
+  if (!list.length) return null
+  return (
+    <div className="dept-im__attachments">
+      {list.map((a) => {
+        const path = String(a.path || '').trim()
+        const name = String(a.name || '').trim() || path.split(/[/\\]/).pop() || '附件'
+        const src =
+          urls[path] ||
+          (/^https?:\/\//i.test(path) || path.startsWith('data:') ? path : '')
+        if (isImageAttachment(a)) {
+          return (
+            <button
+              key={path}
+              type="button"
+              className="dept-im__att-image"
+              title={`在右侧查看 ${name}`}
+              onClick={(e) => {
+                e.preventDefault()
+                e.stopPropagation()
+                openDeptGroupAttachment(a, { sessionKey })
+              }}
+            >
+              {src ? <img src={src} alt={name} loading="lazy" /> : <span>{name}</span>}
+            </button>
+          )
+        }
+        return (
+          <button
+            key={path}
+            type="button"
+            className="dept-im__att-file"
+            title={`在右侧打开 ${path}`}
+            onClick={(e) => {
+              e.preventDefault()
+              e.stopPropagation()
+              openDeptGroupAttachment(a, { sessionKey })
+            }}
+          >
+            {name}
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function DeptGroupCopyBtn({ text }: { text: string }) {
+  const [copied, setCopied] = useState(false)
+  const body = String(text || '').trim()
+  if (!body) return null
+  return (
+    <button
+      type="button"
+      className="dept-im__copy-btn"
+      title={copied ? '已复制' : '复制'}
+      aria-label={copied ? '已复制' : '复制消息'}
+      onClick={(e) => {
+        e.preventDefault()
+        e.stopPropagation()
+        void (async () => {
+          try {
+            await navigator.clipboard.writeText(body)
+            setCopied(true)
+            window.setTimeout(() => setCopied(false), 1200)
+          } catch {
+            toast('复制失败', 'error')
+          }
+        })()
+      }}
+    >
+      {copied ? <Check size={13} strokeWidth={2} aria-hidden /> : <Copy size={13} strokeWidth={2} aria-hidden />}
+    </button>
+  )
 }
 
 type ThreadLine = {
@@ -220,11 +455,48 @@ export function unwrapSpokenReplyJson(raw: string): string {
 }
 
 /**
+ * 剥模型误写进正文的工具壳（``<platform>…</platform>`` / ``<bash>`` / ``<read>`` 等）。
+ * 含常见笔误 ``<platform">``：标签名后多一个引号。
+ * 群聊只给人看口播，这些壳在 1:1 里走工具卡，不能原样露在气泡里。
+ */
+export function stripInlineToolXml(raw: string): string {
+  let t = String(raw || '')
+  if (!t) return t
+  const names = [
+    'platform',
+    'platform_tool',
+    'bash',
+    'read',
+    'write',
+    'edit',
+    'search',
+    'grep',
+    'browser',
+    'str_replace',
+    'apply_patch',
+  ]
+  for (const name of names) {
+    // <name …>…</name> 或 <name">…</name>
+    t = t.replace(new RegExp(`<${name}[^>]*>[\\s\\S]*?<\\/${name}>`, 'gi'), '')
+    // 未闭合：从开标签吃到文末（流式半截 / 漏闭标签）
+    t = t.replace(new RegExp(`<${name}[^>]*>[\\s\\S]*$`, 'gi'), '')
+    t = t.replace(new RegExp(`<\\/${name}>`, 'gi'), '')
+  }
+  // 壳内子标签偶发漏到正文外
+  t = t.replace(
+    /<\/?(?:action|argsjson|args_json|command|title|path|content|old_string|new_string)[^>]*>/gi,
+    '',
+  )
+  return t.replace(/\n{3,}/g, '\n\n').trim()
+}
+
+/**
  * 群聊按微信纯文本显示：去掉工具噪音，并剥掉常见 Markdown 标记
  *（模型偶发仍输出 # / ** / 表格时，界面也不渲染成「文档腔」）。
  */
 export function formatBodyText(raw: string): string {
   let t = String(raw || '')
+  t = stripInlineToolXml(t)
   t = t.replace(/\[工具:[^\]]*\][^\n]*/g, '')
   t = t.replace(/^\s*（发言失败）\s*/gm, '')
   t = t.replace(/^\s*⚠️\s*/gm, '')
@@ -353,7 +625,7 @@ function hasLaterAgentReply(
   return false
 }
 
-/** 气泡下挂派工条：谁被 @、队列态（排队/回答中/已回） */
+/** 气泡下挂派工条：谁被 @、队列态（排队/回答中/已回）；含负责人兜底 */
 function MentionDispatchStrip({
   text,
   members,
@@ -368,7 +640,13 @@ function MentionDispatchStrip({
   msgs: GroupChatMsg[]
 }) {
   const hits = parseMentions(text, members)
-  if (!hits.length) return null
+  const sid = String(sourceMsgId || '').trim()
+  const headCatchJobs = (wakeJobs || []).filter((j) => {
+    if (!sid || String(j.sourceMsgId || '').trim() !== sid) return false
+    if (j.headDefaultCatcher) return true
+    return String(j.chainKey || '').includes('|head-catch|')
+  })
+  if (!hits.length && !headCatchJobs.length) return null
   return (
     <div className="dept-im__dispatch" aria-label="已点名成员">
       {hits.map((h) => {
@@ -398,6 +676,29 @@ function MentionDispatchStrip({
               {resolved.label}
             </span>
             {preview ? <span className="dept-im__dispatch-goal">{preview}</span> : null}
+          </span>
+        )
+      })}
+      {headCatchJobs.map((j) => {
+        const st = j.status
+        const label = wakeStatusLabel(st) || '承接'
+        const later = hasLaterAgentReply(msgs, sourceMsgId, j.agentCode)
+        const show = later && st !== 'queued' && st !== 'running' ? '已回' : label
+        return (
+          <span
+            key={`head-${j.id}`}
+            className={`dept-im__dispatch-chip${st ? ` is-${st}` : ''}${
+              later && st === 'done' ? ' is-done' : ''
+            }`}
+            title="负责人兜底承接"
+          >
+            <span className="dept-im__dispatch-arrow" aria-hidden>
+              →
+            </span>
+            <EmployeeStageAvatar agentCode={j.agentCode} title={j.roleName} size={14} />
+            <span className="dept-im__dispatch-who">{j.roleName}</span>
+            <span className="dept-im__dispatch-status">{later ? '已回' : show}</span>
+            <span className="dept-im__dispatch-goal">负责人承接</span>
           </span>
         )
       })}
@@ -486,6 +787,10 @@ export function HomeDeptGroupChat({
   const [wakeJobs, setWakeJobs] = useState<WakeJobSnapshot[]>([])
   /** 重挂后从审计事件回灌，避免历史 @ 全显示「未入队」 */
   const [auditWakeJobs, setAuditWakeJobs] = useState<WakeJobSnapshot[]>([])
+  const [wakePrefs, setWakePrefs] = useState<DeptGroupWakePrefs>(() => loadDeptGroupWakePrefs())
+  const wakePrefsRef = useRef(wakePrefs)
+  wakePrefsRef.current = wakePrefs
+  useEffect(() => subscribeDeptGroupWakePrefs(setWakePrefs), [])
   const stripWakeJobs = useMemo(
     () => mergeWakeJobSnapshots(wakeJobs, auditWakeJobs),
     [wakeJobs, auditWakeJobs],
@@ -689,10 +994,10 @@ export function HomeDeptGroupChat({
         // 历史回填不整表覆盖：加载窗口内本地已 append 的气泡（用户消息/流式占位）
         // 保留在尾部，避免被更早发起的 DB 读结果抹掉、后续 delta 全部 no-op
         setMsgs((prev) => {
-          if (!prev.length) return recovered
+          if (!prev.length) return dedupeMirroredReplies(recovered as DeptGroupTimelineMsg[]) as GroupChatMsg[]
           const localIds = new Set(prev.map((m) => m.id))
           const backfill = recovered.filter((m) => !localIds.has(m.id))
-          return [...backfill, ...prev]
+          return dedupeMirroredReplies([...backfill, ...prev] as DeptGroupTimelineMsg[]) as GroupChatMsg[]
         })
         // 历史打基线：只 seed DB 回填，不要把加载窗口内新定稿的本地气泡一并标成已播
         markDeptGroupTtsBaseline(
@@ -732,6 +1037,90 @@ export function HomeDeptGroupChat({
     }
     // 只跟部门 id：name 刷新不得清空时间线 / 打断点名
   }, [dept.id])
+
+  /* 后端 channels.send_message / 回执写入群时间线时，前端无 WS 推送 → 轻量轮询合并 */
+  useEffect(() => {
+    const deptId = dept.id
+    const deptName = dept.name
+    let cancelled = false
+    const tick = async () => {
+      if (cancelled || !aliveRef.current) return
+      try {
+        const rows = await loadDeptGroupMessages(deptId, {
+          limit: 80,
+          deptName,
+          finalizeStale: false,
+        })
+        if (cancelled || !aliveRef.current || !rows.length) return
+        setMsgs((prev) => {
+          const byId = new Map(prev.map((m) => [m.id, m]))
+          let changed = false
+          const merged = [...prev]
+          for (const row of rows) {
+            const hit = byId.get(row.id)
+            if (!hit) {
+              merged.push({
+                id: row.id,
+                kind: row.kind,
+                agentCode: row.agentCode,
+                agentName: row.agentName,
+                text: row.text,
+                ts: row.ts,
+                mentions: row.mentions,
+                streaming: !!row.streaming,
+                fromAgentName: row.fromAgentName,
+                error: row.error,
+                workSessionKey: row.workSessionKey,
+                wakeJobId: row.wakeJobId,
+                attachments: row.attachments,
+              })
+              byId.set(row.id, merged[merged.length - 1])
+              changed = true
+              continue
+            }
+            // 后端定稿附件/正文补齐（不覆盖本地仍在流式的气泡）
+            if (hit.streaming) continue
+            const nextAtt = row.attachments
+            const attChanged =
+              JSON.stringify(hit.attachments || []) !== JSON.stringify(nextAtt || [])
+            const textChanged =
+              !String(hit.text || '').trim() && !!String(row.text || '').trim()
+            if (!attChanged && !textChanged) continue
+            Object.assign(hit, {
+              text: textChanged ? row.text : hit.text,
+              attachments: nextAtt?.length ? nextAtt : hit.attachments,
+              agentName: hit.agentName || row.agentName,
+            })
+            changed = true
+          }
+          if (changed) {
+            merged.sort((a, b) => Number(a.ts || 0) - Number(b.ts || 0))
+          }
+          // id 合并后仍可能并存 agent-* 与 dept-reply-*/dept-send-*（镜像接管失败时）；
+          // 即便本轮无新行也再跑一遍，清掉已落库的历史双份。
+          const cleaned = dedupeMirroredReplies(
+            (changed ? merged : prev) as DeptGroupTimelineMsg[],
+          ) as GroupChatMsg[]
+          if (
+            cleaned.length === prev.length &&
+            cleaned.every((m, i) => m.id === prev[i]?.id && m.text === prev[i]?.text)
+          ) {
+            return prev
+          }
+          return cleaned
+        })
+      } catch {
+        /* poll best-effort */
+      }
+    }
+    const timer = window.setInterval(() => {
+      void tick()
+    }, 3500)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [dept.id, dept.name])
 
   useEffect(() => {
     const el = listRef.current
@@ -993,19 +1382,20 @@ export function HomeDeptGroupChat({
           kind: 'agent',
           agentCode: person.agent_code,
           agentName: person.role_name,
-          text: input.attempt > 1 ? '排队后重试…' : '',
+          text: '',
           ts: Date.now(),
           streaming: true,
+          liveTool: '回复中…',
           fromAgentName: input.fromAgentName,
           workSessionKey,
           wakeJobId: input.jobId,
         })
       } else {
         patchMsg(bubbleId, {
-          text: input.attempt > 1 ? '正忙，排队重试中…' : '',
+          text: '',
           streaming: true,
           error: false,
-          liveTool: input.attempt > 1 ? '排队重试中…' : '',
+          liveTool: '回复中…',
           workSessionKey,
           wakeJobId: input.jobId,
         })
@@ -1144,6 +1534,11 @@ export function HomeDeptGroupChat({
                 alive: !!aliveRef.current,
               },
             })
+            if (aliveRef.current && input.signal.aborted) {
+              // 没写出正文就别留「已打断」空气泡
+              setMsgs((prev) => prev.filter((m) => m.id !== bubbleId))
+              bubbleByJobRef.current.delete(input.jobId)
+            }
           }
           return {}
         }
@@ -1190,50 +1585,129 @@ export function HomeDeptGroupChat({
             reply)
           : await streamBodyIntoBubble(bubbleId, reply)
 
-        if (input.depth >= MAX_NEST_DEPTH) return {}
         // 嵌套接力只叫醒部门员工，避免 @小V 自循环。
         // 勿因「本轮目标是寒暄」整段 return：负责人被叫醒后 @ 下属做观众口播必须能入队
         // （逐条用 shouldAutoNestWake / isTrivialGroupNestGoal 判断子目标即可）。
+        const prefs = wakePrefsRef.current
         const nestRoster = membersRef.current.filter(
           (m) => !isDeptGroupStewardCode(m.agent_code),
         )
+        const headCode = String(dept.head_agent_code || '').trim()
+        const speakerIsHead =
+          !!headCode &&
+          String(person.agent_code || '')
+            .trim()
+            .toLowerCase() === headCode.toLowerCase()
+        // depth 触顶：挡住成员再 @ 专人，但**不能**提前 return——否则交活未 @ 时
+        // 负责人兜底永远进不来（分镜师 depth=2 要导演拍板就会哑火）。
+        const canNest = canNestFurther({
+          fromDepth: input.depth,
+          maxDepth: MAX_NEST_DEPTH,
+          speakerIsHead,
+        })
         const nestedFromAt = parseMentions(finalText, nestRoster).filter(
           (x) => x.agent_code !== person.agent_code && !isDeptGroupStewardCode(x.agent_code),
         )
+        // 写了 @某人但花名册没对上（如 @分镜师 vs 漫剧分镜师）→ 明示，避免「上边没人待回复」 silently
+        if (
+          nestedFromAt.length === 0 &&
+          hasUnresolvedAtMentions(finalText, nestRoster)
+        ) {
+          appendMsg({
+            id: `sys-unresolved-at-${person.agent_code}-${Date.now()}`,
+            kind: 'system',
+            text: `${person.role_name} 的 @ 未能匹配本群成员（请用花名册全称或唯一简称）`,
+            ts: Date.now(),
+          })
+        }
+        if (!canNest && nestedFromAt.length > 0) {
+          appendMsg({
+            id: `sys-nest-depth-${person.agent_code}-${Date.now()}`,
+            kind: 'system',
+            text: `${person.role_name} 的 @ 未入队（嵌套过深）；请负责人在群里再 @ 一次专人`,
+            ts: Date.now(),
+          })
+        }
         const woken = new Set<string>()
         const nested: Array<{ person: HomeCmdPerson; goal: string }> = []
-        for (const next of nestedFromAt) {
-          const goal =
-            extractMentionGoal(finalText, next) ||
-            `「${person.role_name}」在群里 @ 了你，请直接在群里回复。`
-          // 成员互相「你也打个招呼」不再自动叫醒；对观众口播/带队发言放行（见 nest-policy）
-          if (!shouldAutoNestWake({ fromDepth: input.depth, goal })) continue
-          woken.add(next.agent_code)
-          nested.push({ person: next, goal })
-        }
-        for (const h of turn.handoffs || []) {
-          if (!h.agentCode || h.agentCode === person.agent_code || woken.has(h.agentCode)) {
-            continue
+        if (canNest) {
+          for (const next of nestedFromAt) {
+            const goal =
+              extractMentionGoal(finalText, next) ||
+              `「${person.role_name}」在群里 @ 了你，请直接在群里回复。`
+            // 成员互相「你也打个招呼」不再自动叫醒；对观众口播/带队发言放行（见 nest-policy）
+            if (!shouldAutoNestWake({ fromDepth: input.depth, goal })) continue
+            woken.add(next.agent_code)
+            nested.push({ person: next, goal })
           }
-          if (isDeptGroupStewardCode(h.agentCode)) continue
-          const next = nestRoster.find((m) => m.agent_code === h.agentCode)
-          if (!next) continue
-          const goal =
-            String(h.content || '').trim() ||
-            `「${person.role_name}」经任务流转派给你，请在群里接手并回复。`
-          if (!shouldAutoNestWake({ fromDepth: input.depth, goal })) continue
-          woken.add(h.agentCode)
-          nested.push({ person: next, goal })
-          if (!new RegExp(`@${escapeReg(next.role_name)}`, 'i').test(finalText)) {
-            appendMsg({
-              id: `sys-handoff-${next.agent_code}-${Date.now()}`,
-              kind: 'system',
-              text: `${person.role_name} 已流转给 @${next.role_name}${
-                h.content ? `：${h.content.slice(0, 120)}` : ''
-              }`,
-              ts: Date.now(),
-              mentions: [next.agent_code],
-            })
+          for (const h of turn.handoffs || []) {
+            if (!h.agentCode || h.agentCode === person.agent_code || woken.has(h.agentCode)) {
+              continue
+            }
+            if (isDeptGroupStewardCode(h.agentCode)) continue
+            const next = nestRoster.find((m) => m.agent_code === h.agentCode)
+            if (!next) continue
+            const goal =
+              String(h.content || '').trim() ||
+              `「${person.role_name}」经任务流转派给你，请在群里接手并回复。`
+            if (!shouldAutoNestWake({ fromDepth: input.depth, goal })) continue
+            woken.add(h.agentCode)
+            nested.push({ person: next, goal })
+            if (!new RegExp(`@${escapeReg(next.role_name)}`, 'i').test(finalText)) {
+              appendMsg({
+                id: `sys-handoff-${next.agent_code}-${Date.now()}`,
+                kind: 'system',
+                text: `${person.role_name} 已流转给 @${next.role_name}${
+                  h.content ? `：${h.content.slice(0, 120)}` : ''
+                }`,
+                ts: Date.now(),
+                mentions: [next.agent_code],
+              })
+            }
+          }
+        }
+        // 员工未 @、也没有流转目标：负责人兜底（由「员工说话也接」开关控制）。
+        // 用户发消息未 @ 始终给负责人，不走这里。
+        // 负责人自己说完不再套娃；已有 @/handoff 目标时不抢戏。
+        // 触顶时仍要兜底——否则「交活要拍板」会落在时间线无人接。
+        let headCatcher = false
+        if (
+          prefs.autoHeadCatch &&
+          !speakerIsHead &&
+          headCode &&
+          nested.length === 0
+        ) {
+          const head = nestRoster.find(
+            (m) =>
+              String(m.agent_code || '')
+                .trim()
+                .toLowerCase() === headCode.toLowerCase(),
+          )
+          if (head && !woken.has(head.agent_code)) {
+            const goal =
+              `「${person.role_name}」在群里发了话但没有 @ 任何人；` +
+              `你是本部门负责人，请接住并回复，或再 @ 专人安排。\n\n` +
+              `对方说：${finalText.slice(0, 400)}`
+            if (shouldAutoNestWake({ fromDepth: input.depth, goal })) {
+              woken.add(head.agent_code)
+              nested.push({ person: head, goal })
+              headCatcher = true
+              const headBusy = (wakeQueueRef.current?.snapshot() || []).some(
+                (j) =>
+                  String(j.agentCode || '').trim().toLowerCase() ===
+                    head.agent_code.toLowerCase() &&
+                  (j.status === 'queued' || j.status === 'running'),
+              )
+              appendMsg({
+                id: `sys-head-catch-${head.agent_code}-${Date.now()}`,
+                kind: 'system',
+                text: headBusy
+                  ? `${person.role_name} 未点名 · 负责人 ${head.role_name} 正忙，已换题接住`
+                  : `${person.role_name} 未点名 · 负责人 ${head.role_name} 承接`,
+                ts: Date.now(),
+                mentions: [head.agent_code],
+              })
+            }
           }
         }
         const q = wakeQueueRef.current
@@ -1243,11 +1717,21 @@ export function HomeDeptGroupChat({
         // chain 用本轮用户根消息防环；sourceMsgId 用当前气泡——派工条挂在谁说的 @ 上就对谁
         const rootId = String(input.sourceMsgId || bubbleId || '').trim()
         const mentionMsgId = String(bubbleId || rootId).trim()
+        // 负责人兜底不占满 depth：最多落到 MAX-1，否则兜底层再 @ 专人会被触顶丢掉
+        const headCatchDepth = headCatcherNestDepth(input.depth, MAX_NEST_DEPTH)
         // 只入队、不 await：否则父任务会一直 running，名单上「回复中」卡到所有下级说完
         for (const item of nested) {
+          const isHeadCatch =
+            headCatcher &&
+            String(item.person.agent_code || '')
+              .trim()
+              .toLowerCase() === headCode.toLowerCase()
+          const nestDepth = isHeadCatch ? headCatchDepth : input.depth + 1
           logDeptGroupWake({
             event: 'nest_enqueue',
-            zh: `嵌套 @ · ${person.role_name} → @${item.person.role_name}`,
+            zh: isHeadCatch
+              ? `负责人兜底 · ${person.role_name} 未 @ → @${item.person.role_name}`
+              : `嵌套 @ · ${person.role_name} → @${item.person.role_name}`,
             deptId: dept.id,
             agentCode: item.person.agent_code,
             roleName: item.person.role_name,
@@ -1255,7 +1739,8 @@ export function HomeDeptGroupChat({
             detail: {
               fromAgentCode: person.agent_code,
               fromAgentName: person.role_name,
-              depth: input.depth + 1,
+              depth: nestDepth,
+              headDefaultCatcher: isHeadCatch,
               goal: String(item.goal || '').slice(0, 160),
             },
           })
@@ -1264,14 +1749,17 @@ export function HomeDeptGroupChat({
               agentCode: item.person.agent_code,
               roleName: item.person.role_name,
               goal: item.goal,
-              depth: input.depth + 1,
+              depth: nestDepth,
               fromAgentName: person.role_name,
               contextSummary: ctx,
               sourceMsgId: mentionMsgId,
-              chainKey: deptGroupWakeChainKey(rootId || bubbleId, item.person.agent_code, {
-                fromAgentCode: person.agent_code,
-                goal: item.goal,
-              }),
+              headDefaultCatcher: isHeadCatch,
+              chainKey: isHeadCatch
+                ? `${rootId || bubbleId}|head-catch|${person.agent_code}->${item.person.agent_code}`
+                : deptGroupWakeChainKey(rootId || bubbleId, item.person.agent_code, {
+                    fromAgentCode: person.agent_code,
+                    goal: item.goal,
+                  }),
             })
             .catch((err: unknown) => {
               logDeptGroupWake({
@@ -1301,12 +1789,9 @@ export function HomeDeptGroupChat({
             jobId: input.jobId,
             detail: { error: String((e as { message?: string })?.message || e) },
           })
-          patchMsg(bubbleId, {
-            text: `「${person.role_name}」正忙，已加入排队…`,
-            streaming: true,
-            liveTool: '排队中…',
-            error: false,
-          })
+          // 排队态不进对话气泡（摘要轨 / 本轮待回复条已有）；清掉空占位，等真正开跑再建
+          setMsgs((prev) => prev.filter((m) => m.id !== bubbleId || !!String(m.text || '').trim()))
+          bubbleByJobRef.current.delete(input.jobId)
           return { busy: true, error: String((e as { message?: string })?.message || e) }
         }
         const msg = String((e as { message?: string })?.message || e || '点名失败')
@@ -1415,10 +1900,29 @@ export function HomeDeptGroupChat({
         }
         if (!aliveRef.current) return
         setWakeJobs(jobs)
-        // @ 入队后立刻挂「正在回复」占位（不必等 pump→run 才建气泡）
+        // 排队只挂摘要轨 /「本轮待回复」；对话区仅在 running 时占位（避免满屏「排队中」）
+        const queuedIds = new Set(
+          jobs.filter((j) => j.status === 'queued').map((j) => j.id),
+        )
+        if (queuedIds.size) {
+          setMsgs((prev) => {
+            let changed = false
+            const next = prev.filter((m) => {
+              const jid = String(m.wakeJobId || '')
+              if (!jid || !queuedIds.has(jid)) return true
+              if (m.streaming && !String(m.text || '').trim()) {
+                bubbleByJobRef.current.delete(jid)
+                changed = true
+                return false
+              }
+              return true
+            })
+            return changed ? next : prev
+          })
+        }
         const placeholders: GroupChatMsg[] = []
         for (const j of jobs) {
-          if (j.status !== 'queued' && j.status !== 'running') continue
+          if (j.status !== 'running') continue
           if (bubbleByJobRef.current.has(j.id)) continue
           const bubbleId = `agent-${j.agentCode}-${j.id}`
           bubbleByJobRef.current.set(j.id, bubbleId)
@@ -1430,7 +1934,7 @@ export function HomeDeptGroupChat({
             text: '',
             ts: j.updatedAt || Date.now(),
             streaming: true,
-            liveTool: j.status === 'queued' ? '排队中…' : '',
+            liveTool: '回复中…',
             workSessionKey: workSessionKeyForSpeaker(dept.id, j.agentCode),
             wakeJobId: j.id,
           })
@@ -1444,12 +1948,12 @@ export function HomeDeptGroupChat({
               persistMsgRef.current(m, 'streaming')
               logDeptGroupWake({
                 event: 'bubble',
-                zh: `气泡占位 · @${m.agentName || m.agentCode}（${m.liveTool || '回复中'}）`,
+                zh: `气泡占位 · @${m.agentName || m.agentCode}（回复中）`,
                 deptId: dept.id,
                 agentCode: m.agentCode,
                 roleName: m.agentName,
                 jobId: m.wakeJobId,
-                detail: { bubbleId: m.id, liveTool: m.liveTool || undefined },
+                detail: { bubbleId: m.id },
               })
             }
             return [...prev, ...add]
@@ -1509,9 +2013,12 @@ export function HomeDeptGroupChat({
             continue
           }
           try {
+            // 必须复用 claim 的 job_id。mint 新 id 会让认领行永远卡在 running，
+            // 心跳超时回收后每次切进群聊又重跑一遍（用户感知：自动给某人发消息）。
             await q.enqueue({
+              id: claimed.job_id,
               agentCode: person.agent_code,
-              roleName: person.role_name,
+              roleName: person.role_name || claimed.role_name,
               goal: claimed.goal,
               depth: claimed.depth,
               fromAgentName: claimed.from_agent_name || undefined,
@@ -1521,6 +2028,11 @@ export function HomeDeptGroupChat({
             })
           } catch (err) {
             console.warn('[dept-group] restore enqueue failed', claimed.job_id, err)
+            void persistWake.recordStatus({
+              jobId: claimed.job_id,
+              status: 'failed',
+              error: `恢复入队失败：${String((err as { message?: string })?.message || err || '失败')}`,
+            })
           }
         }
       } catch (err) {
@@ -1563,6 +2075,70 @@ export function HomeDeptGroupChat({
       })
     },
     [],
+  )
+
+  /** 打断某人：停队列轮次 + chatAbort sticky 会话；可立刻再 @ 插话 */
+  const interruptAgent = useCallback(
+    async (agentCode: string, opts?: { silent?: boolean }) => {
+      const code = String(agentCode || '').trim()
+      if (!code) return
+      const q = wakeQueueRef.current
+      const ids = q?.cancelAgent(code, '已打断') || []
+      const sk = workSessionKeyForSpeaker(dept.id, code)
+      if (sk) {
+        try {
+          await api.chatAbort(sk, undefined, { userInitiated: true, skipRunIdle: true })
+        } catch {
+          /* best-effort */
+        }
+      }
+      if (ids.length) {
+        const dropPlaceholder = (text: string) => {
+          const t = String(text || '').trim()
+          return !t || t === '（已打断）'
+        }
+        setMsgs((prev) =>
+          prev.flatMap((m) => {
+            if (!m.streaming) return [m]
+            const hitJob = !!(m.wakeJobId && ids.includes(m.wakeJobId))
+            const hitSpeaker = !m.wakeJobId && m.agentCode === code
+            if (!hitJob && !hitSpeaker) return [m]
+            if (dropPlaceholder(m.text)) return []
+            return [{ ...m, streaming: false, liveTool: '', error: false }]
+          }),
+        )
+        for (const id of ids) bubbleByJobRef.current.delete(id)
+      }
+      const name =
+        rosterRef.current.find((m) => m.agent_code === code)?.role_name ||
+        membersRef.current.find((m) => m.agent_code === code)?.role_name ||
+        code
+      logDeptGroupWake({
+        event: 'interrupt',
+        zh: `打断 · @${name}`,
+        deptId: dept.id,
+        agentCode: code,
+        roleName: name,
+        detail: { jobIds: ids, workSessionKey: sk },
+      })
+      if (!opts?.silent) toast(`已打断 ${name}`, 'info')
+    },
+    [dept.id],
+  )
+
+  const interruptAllActive = useCallback(async () => {
+    const codes = wakeQueueRef.current?.activeAgentCodes() || []
+    if (!codes.length) {
+      toast('当前没有正在回复的人', 'info')
+      return
+    }
+    await Promise.all(codes.map((code) => interruptAgent(code, { silent: true })))
+    toast(codes.length === 1 ? '已打断' : `已打断 ${codes.length} 人`, 'info')
+  }, [interruptAgent])
+
+  const anyWakeActive = useMemo(
+    () => wakeJobs.some((j) => j.status === 'queued' || j.status === 'running'),
+    [wakeJobs],
   )
 
   const insertMention = useCallback(
@@ -1625,6 +2201,7 @@ export function HomeDeptGroupChat({
   /* 把排队/回复中同步给摘要名单：以气泡 streaming 为准，避免父任务等嵌套时假「回复中」 */
   useEffect(() => {
     const map: DeptGroupLiveMap = {}
+    const activity: DeptGroupLiveActivityMap = {}
     const streamingByJob = new Map<string, boolean>()
     const streamingCodes = new Set<string>()
     for (const m of msgs) {
@@ -1635,6 +2212,8 @@ export function HomeDeptGroupChat({
       if (m.streaming) {
         streamingCodes.add(code)
         map[code] = 'running'
+        const line = streamingToolLiveLine(m)
+        if (line) activity[code] = line
       }
     }
     for (const j of wakeJobs) {
@@ -1652,6 +2231,7 @@ export function HomeDeptGroupChat({
       }
     }
     setDeptGroupLiveMap(dept.id, map)
+    setDeptGroupLiveActivity(dept.id, activity)
   }, [dept.id, wakeJobs, msgs])
 
   useEffect(() => {
@@ -1752,7 +2332,16 @@ export function HomeDeptGroupChat({
       // 原实现写死「最近 8 条 × 每条 240 字」——条数与真实上下文压力无关：
       // 8 条长的和 8 条短的能差好几倍 token。改成按 token 预算从新往旧累加。
       const recentCtx = buildRecentGroupContext(msgsRef.current)
-      // 未 @ → 部门负责人（无负责人再小V 兜底）；@ 多人 → 各人入队。
+      // 插话：先 abort sticky 会话；队列侧 enqueue 也会换题打断，只接最新一条。
+      const activeCodes = new Set(wakeQueueRef.current?.activeAgentCodes() || [])
+      const toInterrupt = targets
+        .map((p) => String(p.agent_code || '').trim())
+        .filter((c) => c && activeCodes.has(c))
+      if (toInterrupt.length) {
+        await Promise.all(toInterrupt.map((c) => interruptAgent(c, { silent: true })))
+      }
+      // 用户未 @ → 部门负责人（始终）；@ 多人 → 各人开跑（无排队，再 @ 即换题）。
+      // 「员工说话也接」开关只影响员工嵌套兜底，不挡用户。
       // 入队即解锁：不 await 整轮回复，否则输入框被锁到所有目标说完（busy 退避可拖几分钟）。
       void Promise.all(
         targets.map((person) =>
@@ -1928,6 +2517,36 @@ export function HomeDeptGroupChat({
               </p>
             </div>
             <div className="dept-im__head-actions">
+              <button
+                type="button"
+                className={`dept-im__pref-switch${wakePrefs.autoHeadCatch ? ' is-on' : ''}`}
+                role="switch"
+                title={
+                  wakePrefs.autoHeadCatch
+                    ? '开着：员工说话没@人时，负责人也会接。关掉后，员工没@就不叫负责人'
+                    : '关着：员工说话没@人时，负责人不接。打开后，负责人会自动接住'
+                }
+                aria-checked={wakePrefs.autoHeadCatch}
+                aria-label={
+                  wakePrefs.autoHeadCatch ? '关闭：员工说话也接' : '开启：员工说话也接'
+                }
+                onClick={() => {
+                  const next = saveDeptGroupWakePrefs({
+                    autoHeadCatch: !wakePrefs.autoHeadCatch,
+                  })
+                  setWakePrefs(next)
+                  toast(
+                    next.autoHeadCatch
+                      ? '已打开：员工说话没@人时，负责人会接'
+                      : '已关闭：员工说话没@人时，负责人不接',
+                  )
+                }}
+              >
+                <span className="dept-im__pref-switch-label">员工说话也接</span>
+                <span className="dept-im__pref-switch-track" aria-hidden>
+                  <span className="dept-im__pref-switch-knob" />
+                </span>
+              </button>
               {ttsUtterance && !ttsMuted ? (
                 <button
                   type="button"
@@ -2040,15 +2659,25 @@ export function HomeDeptGroupChat({
                       if (e.detail >= 2) return
                       insertMention(m)
                     }}
+                    onContextMenu={(e) => {
+                      e.preventDefault()
+                      e.stopPropagation()
+                      insertMention(m)
+                    }}
                     onDoubleClick={() => void loadThread(m.agent_code)}
-                    title={`${m.role_name} · ${steward ? '群管家' : personDutyLabel(m)}`}
+                    title={`${m.role_name} · ${steward ? '群管家' : personDutyLabel(m)} · 右键 @点名`}
                   >
                     <span
                       className="evo-home-cmd__gc-chip-avatar"
-                      title={`${m.role_name} · 资料`}
+                      title={`${m.role_name} · 资料 · 右键 @点名`}
                       onClick={(e) => {
                         e.stopPropagation()
                         openProfile(m, e.clientX, e.clientY)
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault()
+                        e.stopPropagation()
+                        insertMention(m)
                       }}
                     >
                       <EmployeeStageAvatar
@@ -2073,34 +2702,44 @@ export function HomeDeptGroupChat({
         {isMain && wakeJobs.some((j) => j.status === 'queued' || j.status === 'running') ? (
           <div className="dept-im__wake-rail" aria-label="本轮待回复">
             <span className="dept-im__wake-rail-label">本轮待回复</span>
-            {wakeJobs
-              .filter((j) => j.status === 'queued' || j.status === 'running')
-              .map((j) => (
-                <button
-                  key={j.id}
-                  type="button"
-                  className={`dept-im__wake-rail-chip is-${j.status}`}
-                  title={j.goal || j.roleName}
-                  onClick={() => {
-                    if (j.agentCode) {
-                      openEmployeeProcess({
-                        agent_code: j.agentCode,
-                        role_name: j.roleName || j.agentCode,
-                      })
-                    }
-                  }}
-                >
-                  <EmployeeStageAvatar
-                    agentCode={j.agentCode}
-                    title={j.roleName}
-                    size={16}
-                    busy={j.status === 'running'}
-                  />
-                  <span className="dept-im__wake-rail-who">{j.roleName || j.agentCode}</span>
-                  <span className="dept-im__wake-rail-st">
-                    {j.status === 'running' ? '回复中' : '排队中'}
-                  </span>
-                </button>
+            {collapseWakeJobsForRail(
+              wakeJobs.filter((j) => j.status === 'queued' || j.status === 'running'),
+            ).map((j) => (
+                <span key={j.id} className={`dept-im__wake-rail-chip is-${j.status}`}>
+                  <button
+                    type="button"
+                    className="dept-im__wake-rail-main"
+                    title={j.goal || j.roleName}
+                    onClick={() => {
+                      if (j.agentCode) {
+                        openEmployeeProcess({
+                          agent_code: j.agentCode,
+                          role_name: j.roleName || j.agentCode,
+                        })
+                      }
+                    }}
+                  >
+                    <EmployeeStageAvatar
+                      agentCode={j.agentCode}
+                      title={j.roleName}
+                      size={16}
+                      busy={j.status === 'running'}
+                    />
+                    <span className="dept-im__wake-rail-who">{j.roleName || j.agentCode}</span>
+                    <span className="dept-im__wake-rail-st">回复中</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="dept-im__wake-rail-stop"
+                    title={`打断 ${j.roleName || j.agentCode}`}
+                    aria-label={`打断 ${j.roleName || j.agentCode}`}
+                    onClick={() => {
+                      if (j.agentCode) void interruptAgent(j.agentCode)
+                    }}
+                  >
+                    <Square size={10} strokeWidth={2.5} fill="currentColor" aria-hidden />
+                  </button>
+                </span>
               ))}
           </div>
         ) : null}
@@ -2115,22 +2754,27 @@ export function HomeDeptGroupChat({
                   members[0]?.role_name ||
                   '负责人'
                 return isMain
-                  ? `直接说事由「${headLabel}」承接；需要谁就 @成员点名`
-                  : `直接说事交给「${headLabel}」，或 @成员点名`
+                  ? `直接说，「${headLabel}」会回；要指定谁就 @TA`
+                  : `直接说，「${headLabel}」会回；或 @成员`
               })()}
             </div>
           ) : (
             msgs
-              .filter((msg) => !(isMain && isNoiseSystemMsg(msg)))
+              .filter(
+                (msg) =>
+                  !(isMain && isNoiseSystemMsg(msg)) &&
+                  String(msg.text || '').trim() !== '（已打断）',
+              )
               .flatMap((msg, idx, list) => {
+                const speakerName = resolveMsgAgentName(msg, roster)
                 const who =
                   msg.kind === 'user'
                     ? selfName
                     : msg.kind === 'system'
                       ? '系统'
                       : msg.fromAgentName
-                        ? `${msg.agentName || msg.agentCode} ← ${msg.fromAgentName}`
-                        : msg.agentName || msg.agentCode || '成员'
+                        ? `${speakerName} ← ${msg.fromAgentName}`
+                        : speakerName
                 const clickable = !!(msg.agentCode || msg.mentions?.length)
                 const prevTs = idx > 0 ? list[idx - 1]?.ts : null
                 const timeLabel =
@@ -2151,7 +2795,9 @@ export function HomeDeptGroupChat({
                 }
 
                 if (isMain && msg.kind !== 'system') {
-                  const agentName = msg.agentName || msg.agentCode || '成员'
+                  const agentName = resolveMsgAgentName(msg, roster)
+                  const groupSk =
+                    String(shellSessionKey || '').trim() || deptChatSessionKey(dept.id)
                   return [
                     timeNode,
                     <div
@@ -2164,8 +2810,8 @@ export function HomeDeptGroupChat({
                         <button
                           type="button"
                           className="dept-im__avatar-btn"
-                          title={`${agentName} · 资料`}
-                          aria-label={`查看 ${agentName} 资料`}
+                          title={`${agentName} · 左键资料 · 右键 @点名`}
+                          aria-label={`查看 ${agentName} 资料；右键点名`}
                           onClick={(e) => {
                             e.stopPropagation()
                             openProfile(
@@ -2176,6 +2822,25 @@ export function HomeDeptGroupChat({
                               },
                               e.clientX,
                               e.clientY,
+                            )
+                          }}
+                          onContextMenu={(e) => {
+                            e.preventDefault()
+                            e.stopPropagation()
+                            const code = String(msg.agentCode || '').trim()
+                            if (!code) return
+                            const known = roster.find((m) => m.agent_code === code)
+                            insertMention(
+                              known ||
+                                ({
+                                  agent_code: code,
+                                  role_name: agentName,
+                                  department: '',
+                                  reports_to: '',
+                                  status: '',
+                                  busy: !!msg.streaming,
+                                  summary: '',
+                                } as HomeCmdPerson),
                             )
                           }}
                         >
@@ -2194,7 +2859,7 @@ export function HomeDeptGroupChat({
                             {msg.agentCode ? (
                               <span
                                 className="dept-im__head-name is-clickable"
-                                title={`${agentName} · 资料`}
+                                title={`${agentName} · 左键资料 · 右键 @点名`}
                                 onClick={(e) => {
                                   e.stopPropagation()
                                   openProfile(
@@ -2203,51 +2868,94 @@ export function HomeDeptGroupChat({
                                     e.clientY,
                                   )
                                 }}
+                                onContextMenu={(e) => {
+                                  e.preventDefault()
+                                  e.stopPropagation()
+                                  const code = String(msg.agentCode || '').trim()
+                                  if (!code) return
+                                  const known = roster.find((m) => m.agent_code === code)
+                                  insertMention(
+                                    known ||
+                                      ({
+                                        agent_code: code,
+                                        role_name: agentName,
+                                        department: '',
+                                        reports_to: '',
+                                        status: '',
+                                        busy: false,
+                                        summary: '',
+                                      } as HomeCmdPerson),
+                                  )
+                                }}
                               >
                                 {agentName}
                               </span>
                             ) : (
                               <span className="dept-im__head-name">{agentName}</span>
                             )}
-                            {msg.streaming ? (
-                              <span className="dept-im__head-state">
-                                {!msg.text && /^排队/.test(String(msg.liveTool || ''))
-                                  ? '排队中'
-                                  : '回复中'}
-                              </span>
-                            ) : null}
                           </div>
                         ) : null}
-                        <button
-                          type="button"
-                          className={`dept-im__bubble dept-im__bubble--${msg.kind}${
-                            clickable ? ' is-clickable' : ''
-                          }`}
-                          onClick={() => onClickMsg(msg)}
-                          disabled={!clickable}
-                          aria-label={
-                            msg.kind === 'agent'
-                              ? `${who}${msg.streaming ? ' · 回复中' : ''}`
-                              : undefined
-                          }
-                        >
-                          <div className="dept-im__bubble-text">
-                            {msg.streaming && !msg.text ? (
-                              <span className="evo-home-cmd__gc-thinking">正在回复…</span>
-                            ) : (
-                              renderTextWithMentions(msg.text, roster)
-                            )}
-                            {msg.streaming && msg.text ? (
-                              <span className="evo-home-cmd__gc-caret" aria-hidden />
-                            ) : null}
-                          </div>
-                        </button>
-                        {msg.streaming && oneLineLiveTool(msg.liveTool) ? (
-                          <div
-                            className="dept-im__live-line"
-                            title={oneLineLiveTool(msg.liveTool, 200)}
+                        <div className="dept-im__bubble-wrap">
+                          <button
+                            type="button"
+                            className={`dept-im__bubble dept-im__bubble--${msg.kind}${
+                              clickable ? ' is-clickable' : ''
+                            }`}
+                            onClick={() => onClickMsg(msg)}
+                            disabled={!clickable}
+                            aria-label={
+                              msg.kind === 'agent'
+                                ? `${agentName}${msg.streaming ? ' · 回复中' : ''}`
+                                : undefined
+                            }
                           >
-                            {oneLineLiveTool(msg.liveTool)}
+                            <div className="dept-im__bubble-text">
+                              {(() => {
+                                if (!msg.streaming) {
+                                  return (
+                                    <>
+                                      {renderTextWithMentions(msg.text, roster)}
+                                      <DeptGroupAttachmentBlock
+                                        attachments={msg.attachments}
+                                        sessionKey={groupSk}
+                                      />
+                                    </>
+                                  )
+                                }
+                                const live = streamingBubbleContent(msg)
+                                if (live.kind === 'text') {
+                                  return (
+                                    <>
+                                      {renderTextWithMentions(live.text, roster)}
+                                      <span className="evo-home-cmd__gc-caret" aria-hidden />
+                                    </>
+                                  )
+                                }
+                                if (live.kind === 'tool') {
+                                  return (
+                                    <span className="evo-home-cmd__gc-thinking is-live">
+                                      {live.text}
+                                    </span>
+                                  )
+                                }
+                                return (
+                                  <span className="evo-home-cmd__gc-thinking is-live is-pending">
+                                    <span className="dept-im__live-dot" aria-hidden />
+                                    回复中
+                                  </span>
+                                )
+                              })()}
+                            </div>
+                          </button>
+                          {!msg.streaming ? <DeptGroupCopyBtn text={msg.text} /> : null}
+                        </div>
+                        {msg.streaming && streamingToolLiveLine(msg) ? (
+                          <div
+                            className="dept-im__live-line is-active"
+                            title={streamingToolLiveLine(msg)}
+                          >
+                            <span className="dept-im__live-dot" aria-hidden />
+                            {streamingToolLiveLine(msg)}
                           </div>
                         ) : null}
                         {!msg.streaming && msg.text ? (
@@ -2271,40 +2979,85 @@ export function HomeDeptGroupChat({
                   ].filter(Boolean)
                 }
 
+                const asideSk =
+                  String(shellSessionKey || '').trim() || deptChatSessionKey(dept.id)
                 return (
-                  <button
+                  <div
                     key={msg.id}
-                    type="button"
                     className={`evo-home-cmd__gc-msg evo-home-cmd__gc-msg--${msg.kind}${
                       clickable ? ' is-clickable' : ''
                     }${msg.streaming ? ' is-streaming' : ''}${msg.error ? ' is-error' : ''}`}
-                    onClick={() => onClickMsg(msg)}
-                    disabled={!clickable}
                   >
                     {msg.kind === 'user' ? null : (
                       <div className="evo-home-cmd__gc-msg-meta">
-                        <span className="evo-home-cmd__gc-msg-who">
-                          {who}
-                          {msg.streaming ? ' · 回复中' : ''}
-                        </span>
+                        <span className="evo-home-cmd__gc-msg-who">{who}</span>
                       </div>
                     )}
-                    <div className="evo-home-cmd__gc-msg-text">
-                      {msg.streaming && !msg.text ? (
-                        <span className="evo-home-cmd__gc-thinking">正在回复…</span>
-                      ) : (
-                        renderTextWithMentions(msg.text, roster, 'evo-home-cmd__gc-mention')
-                      )}
-                      {msg.streaming && msg.text ? (
-                        <span className="evo-home-cmd__gc-caret" aria-hidden />
-                      ) : null}
-                    </div>
-                    {msg.streaming && oneLineLiveTool(msg.liveTool) ? (
-                      <div
-                        className="evo-home-cmd__gc-live-line"
-                        title={oneLineLiveTool(msg.liveTool, 200)}
+                    <div className="dept-im__bubble-wrap evo-home-cmd__gc-msg-wrap">
+                      <button
+                        type="button"
+                        className="evo-home-cmd__gc-msg-hit"
+                        onClick={() => onClickMsg(msg)}
+                        disabled={!clickable}
+                        aria-label={
+                          msg.kind === 'agent'
+                            ? `${who}${msg.streaming ? ' · 回复中' : ''}`
+                            : undefined
+                        }
                       >
-                        {oneLineLiveTool(msg.liveTool)}
+                        <div className="evo-home-cmd__gc-msg-text">
+                          {(() => {
+                            if (!msg.streaming) {
+                              return (
+                                <>
+                                  {renderTextWithMentions(
+                                    msg.text,
+                                    roster,
+                                    'evo-home-cmd__gc-mention',
+                                  )}
+                                  <DeptGroupAttachmentBlock
+                                    attachments={msg.attachments}
+                                    sessionKey={asideSk}
+                                  />
+                                </>
+                              )
+                            }
+                            const live = streamingBubbleContent(msg)
+                            if (live.kind === 'text') {
+                              return (
+                                <>
+                                  {renderTextWithMentions(
+                                    live.text,
+                                    roster,
+                                    'evo-home-cmd__gc-mention',
+                                  )}
+                                  <span className="evo-home-cmd__gc-caret" aria-hidden />
+                                </>
+                              )
+                            }
+                            if (live.kind === 'tool') {
+                              return (
+                                <span className="evo-home-cmd__gc-thinking is-live">
+                                  {live.text}
+                                </span>
+                              )
+                            }
+                            return (
+                              <span className="evo-home-cmd__gc-thinking is-live is-pending">
+                                回复中
+                              </span>
+                            )
+                          })()}
+                        </div>
+                      </button>
+                      {!msg.streaming ? <DeptGroupCopyBtn text={msg.text} /> : null}
+                    </div>
+                    {msg.streaming && streamingToolLiveLine(msg) ? (
+                      <div
+                        className="evo-home-cmd__gc-live-line is-active"
+                        title={streamingToolLiveLine(msg)}
+                      >
+                        {streamingToolLiveLine(msg)}
                       </div>
                     ) : null}
                     {!msg.streaming && msg.text ? (
@@ -2316,7 +3069,7 @@ export function HomeDeptGroupChat({
                         msgs={msgs}
                       />
                     ) : null}
-                  </button>
+                  </div>
                 )
               })
           )}
@@ -2375,9 +3128,24 @@ export function HomeDeptGroupChat({
               </div>
               <div className="react-chat-composer-toolbar">
                 <div className="react-chat-composer-leading">
-                  <span className="dept-im__composer-hint">@ 点名成员，各自回复</span>
+                  <span className="dept-im__composer-hint">
+                    {anyWakeActive
+                      ? '可直接插话：再 @ 会打断并接最新一句'
+                      : '@ 点名成员，各自回复'}
+                  </span>
                 </div>
                 <div className="react-chat-composer-trailing">
+                  {anyWakeActive ? (
+                    <button
+                      type="button"
+                      className="react-chat-icon-send-btn dept-im__composer-stop"
+                      onClick={() => void interruptAllActive()}
+                      title="打断所有正在回复的人"
+                      aria-label="全部打断"
+                    >
+                      <Square size={16} strokeWidth={2.25} fill="currentColor" aria-hidden />
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     className="react-chat-icon-send-btn"
@@ -2420,6 +3188,18 @@ export function HomeDeptGroupChat({
                 onKeyDown={onKeyDown}
                 disabled={sending}
               />
+              {anyWakeActive ? (
+                <button
+                  type="button"
+                  className="evo-home-cmd__gc-send dept-im__composer-stop"
+                  onClick={() => void interruptAllActive()}
+                  title="打断所有正在回复的人"
+                  aria-label="全部打断"
+                >
+                  <Square className="evo-home-ic" fill="currentColor" />
+                  打断
+                </button>
+              ) : null}
               <button
                 type="button"
                 className="evo-home-cmd__gc-send"

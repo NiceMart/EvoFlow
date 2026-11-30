@@ -311,7 +311,7 @@ export async function runDeptMemberWorkTurn(
     hints.push({
       kind: 'behavior',
       text:
-        '用户未 @ 任何人；你是本部门负责人，请先接住本条。'
+        '本条无人点名（用户或成员发言都未 @）；你是本部门负责人，请先接住本条。'
         + '能自己答就答；确实需要专人时再在正文 @ 岗位名交代。'
         + '对用户说话用岗位名，不要写内部编码。',
     })
@@ -336,6 +336,8 @@ export async function runDeptMemberWorkTurn(
       text:
         '把该你说的说完即可。打招呼/报到不要再 @ 同事或小V；'
         + '只有本轮明确要推进的新活才 @，且不要重复点名已经出过面的人。'
+        + '同群说话优先正文 @；若用 employees.chat_send 会进对方群聊会话（不是 1:1 私聊）。'
+        + '禁止再用 dispatch / wake 开私有值班轮。'
         + '对用户说话用岗位名，不要写 agent_code / 内部编码。',
     })
   }
@@ -389,15 +391,16 @@ export async function runDeptMemberWorkTurn(
     if (st === 'error' || st === 'aborted') {
       streamError = String(p.errorMessage || p.error || '本轮回复已中断')
     }
-    if (st === 'tool' || st === 'tool_result') {
+    if (st === 'tool' || st === 'tool_result' || st === 'tool_call' || st === 'activity') {
       ingestHandoffs(p.data)
       ingestHandoffs(p.result)
       ingestHandoffs(p.output)
       ingestHandoffs(p.content)
       ingestHandoffs(p)
-      if (st === 'tool') {
-        const line = liveToolLineFromChatPayload(p)
-        if (line) opts.onActivity?.({ kind: 'tool', text: line })
+      const line = liveToolLineFromChatPayload(p)
+      if (line) {
+        const suffix = st === 'tool_result' ? ' · 完成' : ''
+        opts.onActivity?.({ kind: 'tool', text: `${line}${suffix}` })
       }
     } else if (st === 'delta') {
       const piece = extractAssistantText(p)
@@ -514,6 +517,16 @@ export async function runDeptMemberWorkTurn(
       }
       if (Date.now() >= deadline) throw new Error('等待本轮回复超时，请查看员工处理过程')
       await new Promise((resolve) => setTimeout(resolve, 750))
+    }
+    if (opts.signal?.aborted) {
+      try {
+        await api.chatAbort(sk, targetRunId || undefined, {
+          userInitiated: true,
+          skipRunIdle: true,
+        })
+      } catch {
+        /* best-effort stop */
+      }
     }
     markPerf('result_ready')
     return {

@@ -6,6 +6,90 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.3.62] - 2026-11-29
+
+相对 **1.3.61**：部门群外发与回执镜像；群聊偏好；唤醒队列/转写与首页群聊 UI。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.62.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Added
+
+- **部门群外发**：主 Agent 可向外发群消息，回执镜像到群时间线
+- **部门群偏好**：群聊偏好落盘
+
+### Fixed
+
+- **唤醒队列 / 转写**：排队、派发状态与转写拼接更准
+- **部门群 UI**：首页群聊、信息栏与样式衔接更顺
+
+### Changed
+
+- **Lead 提示 / platform**：部门群相关工具与动作对齐
+
+## [1.3.61] - 2026-11-28
+
+相对 **1.3.60**：Agent 配置落盘 SoT；协作回执通知；部门群 UI。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.61.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **Agent 配置 / 落盘**：agents 配置与资产路径对齐
+- **协作回执通知**：完成通知去重与投递更稳
+- **部门群 UI**：首页群聊与工作区信息栏衔接更顺
+
+### Changed
+
+- **员工提示组装**：组织花名册 / platform / 部门群 IM 提示对齐
+
+## [1.3.60] - 2026-11-28
+
+相对 **1.3.59**：部门群唤醒/@提及/嵌套策略；员工部门 platform 动作；部门群 UI。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.60.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Added
+
+- **员工部门 platform**：部门相关治理动作与反馈更完整
+- **部门群嵌套策略**：嵌套与唤醒队列规则更清晰
+
+### Fixed
+
+- **部门群唤醒 / @提及**：提示、队列与路由更稳
+- **部门群 UI**：首页群聊与会话列表衔接更顺
+
+### Changed
+
+- **员工 CLI**：部门相关命令能力补强
+
+## [1.3.59] - 2026-11-27
+
+相对 **1.3.58**：V4 remint 镜像更稳；小米助手与部门群微调；平台反馈/流预览。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.59.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **V4 remint / 镜像**：thread 重铸后行映射与视口诊断更准
+- **平台反馈 / 流预览**：AG-UI 平台结果与流式写预览更稳
+
+### Changed
+
+- **小米助手**：人设与工具策略提示更新
+- **部门群 / 工作区**：群聊与信息栏体验微调
+
+## [1.3.58] - 2026-11-27
+
+相对 **1.3.57**：修复 macOS x64 DMG（Permission denied）；会话列表按组加载更多；V4 remint/rehydrate 与内存压力。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.58.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **macOS x64 正式包**：DMG 重试用 `tauri bundle` + embed 权重可读，避免 cargo 指纹 Permission denied
+- **会话列表**：分组树「加载更多」挂组内
+- **V4 尾快照**：remint / rehydrate 场景处理更准
+
+### Changed
+
+- **渲染内存压力 / 投影窗**：cap 与停流日志
+- **数据保留 / 执行态查询**：后台与查询补强
+
 ## [1.3.57] - 2026-11-27
 
 相对 **1.3.56**：补回被 gitignore 误忽略的待发送队列会话模块，正式包前端构建可过。
