@@ -26,10 +26,17 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from app.gateway.db_async import run_db
+from evoflow.persistence import dept_group_sticky_repositories as sticky_repo
 from evoflow.persistence import dept_group_wake_repositories as wake_repo
 
 router = APIRouter(prefix="/api/dept-groups", tags=["dept-groups"])
 logger = logging.getLogger(__name__)
+
+
+class StickyEnsureBody(BaseModel):
+    dept_id: str = Field(..., min_length=1)
+    agent_code: str = Field(..., min_length=1)
+    maybe_rollover: bool = True
 
 
 class WakeEnqueueBody(BaseModel):
@@ -62,6 +69,21 @@ def _public_job(job: dict[str, Any] | None) -> dict[str, Any] | None:
     out = dict(job)
     out["steward_mode"] = bool(out.get("steward_mode"))
     return out
+
+
+@router.post("/sticky/ensure", summary="解析（并可轮转）部门群员工 sticky")
+async def ensure_dept_sticky(body: StickyEnsureBody) -> dict[str, Any]:
+    """返回当前应使用的 ``session_key``；超阈且空闲时自动 :rN 轮转并继承摘要。"""
+
+    def _do() -> dict[str, Any]:
+        return sticky_repo.ensure_active_sticky(
+            dept_id=body.dept_id,
+            agent_code=body.agent_code,
+            maybe_rollover=bool(body.maybe_rollover),
+        )
+
+    out = await run_db(_do)
+    return {"ok": True, **out}
 
 
 @router.post("/wake-jobs/enqueue", summary="记录一条群叫醒任务（幂等）")
@@ -140,10 +162,10 @@ async def list_pending_wake_jobs(
     agent_code: str = Query("", description="员工 code，留空=全部"),
     limit: int = Query(100, ge=1, le=500),
 ) -> dict[str, Any]:
-    """只返回 queued/running，且顺手把心跳超时的 running 退回队列。
+    """只返回 queued/running，且顺手把心跳超时的 running 落成 failed。
 
-    回收放在读路径上是有意的：恢复本身就发生在「页面刚打开」这一刻，
-    此时最需要把崩溃留下的死任务解开，否则前端恢复后仍然领不到队头。
+    回收放在读路径上是有意的：页面刚打开时把崩溃留下的死任务解开，
+    避免队头永久堵死。不再退回 queued——退回会被误当成「可自动续跑」。
     """
 
     def _do() -> dict[str, Any]:
@@ -169,16 +191,12 @@ class WakeClaimBody(BaseModel):
 
 @router.post("/wake-jobs/claim", summary="认领该员工最老的一条任务（同人串行）")
 async def claim_wake_job(body: WakeClaimBody) -> dict[str, Any]:
-    """**恢复队列必须走这里，不能直接重跑。**
+    """认领队头（queued→running）。同人串行：已有存活 running 则返回 null。
 
-    【self-evolution-bot · 2026-11-20 · 第88轮 · 模型:deepseek-v4.1-flash-1017】
+    前端冷启动不再用本接口自动续跑；挂载时若清残留会 claim 后立刻 failed。
+    心跳超时的 running 会先被 reclaim 成 failed，不会再变成可领的 queued。
 
-    为什么恢复要认领而不是直接重排：页面每次挂载都会调一次恢复，
-    若直接重排就会每开一次页面重跑一轮（重复回复 + 重复计费）。
-    认领带状态迁移（queued→running）与同人串行检查，
-    天然把「同一条任务被两个标签页各自跑一遍」挡住。
-
-    返回 ``job=null`` 表示：没有可跑的（已跑完 / 别人正在跑且心跳新鲜）。
+    返回 ``job=null`` 表示：没有可跑的（已跑完 / 别人正在跑且心跳新鲜 / 已作废）。
     """
 
     def _do() -> dict[str, Any]:

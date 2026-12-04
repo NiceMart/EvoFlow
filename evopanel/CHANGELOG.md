@@ -6,6 +6,70 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.3.66] - 2026-12-04
+
+相对 **1.3.65**：协作续跑与任务通知；嵌入两阶段超时；V4 投影窗/内存压力；部门群列表缓存。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.66.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **协作续跑 / 通知**：任务通知持久化唤醒与续跑更稳
+- **嵌入超时**：embed 客户端两阶段超时
+- **V4 投影窗 / 折叠**：投影窗口 cap 与折叠健康更准
+
+### Changed
+
+- **部门群 / 会话列表**：列表缓存与部门分区衔接
+- **浏览器面板 / 上下文压缩**：面板状态与压缩策略微调
+
+## [1.3.65] - 2026-12-02
+
+相对 **1.3.64**：提示词缓存诊断；循环检测与上下文用量提示；平台反馈右栏与浏览器面板。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.65.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **循环检测**：中间件判据更准
+- **上下文用量提示**：用量提示中间件与测试对齐
+- **平台反馈右栏**：打开舞台与反馈展示更稳
+
+### Changed
+
+- **提示词缓存**：缓存命中指标、观测汇总与诊断脚本
+- **部门群 / 浏览器面板**：群聊与内嵌浏览器衔接
+
+## [1.3.64] - 2026-12-02
+
+相对 **1.3.63**：TTS 订阅失效熔断；渠道坏凭证自动关闭；部门群粘性/偏好；平台反馈与会话列表。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.64.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **语音 TTS 刷屏**：订阅过期熔断，避免每句 502+堆栈
+- **渠道坏凭证**：永久鉴权失败后自动关闭通道
+- **部门群偏好 / 粘性**：群偏好与粘性成员落盘更稳
+
+### Changed
+
+- **部门群 / 会话列表**：首页群聊与成员工作会话衔接
+- **V4 流桥 / 平台反馈**：流行桥接与 OpenAI 动作反馈对齐
+
+## [1.3.63] - 2026-11-30
+
+相对 **1.3.62**：忙会话避让；部门群唤醒持久化；V4 工作段交错；员工右栏衔接。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.63.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **忙会话避让**：发消息时避开正在忙的会话
+- **部门群唤醒**：持久化与仓库查询更稳
+- **V4 工作段**：运行中文本交错与回合工作段拼接更准
+
+### Changed
+
+- **员工右栏 / 工作区**：进程面板与文件树衔接
+- **部门群 UI**：首页群聊与成员工作会话同步
+
 ## [1.3.62] - 2026-11-29
 
 相对 **1.3.61**：部门群外发与回执镜像；群聊偏好；唤醒队列/转写与首页群聊 UI。

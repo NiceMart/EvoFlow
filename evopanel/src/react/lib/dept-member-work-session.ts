@@ -2,9 +2,11 @@
  * 部门群聊 @ 成员：复用 proactive 员工对话会话（全工具 harness + 多轮历史），
  * 不用会议 speak_in_meeting 口头模板。
  *
- * sessionKey 稳定为 ``proactive:{code}:chat:dept-{deptId}``，同一部门同一人始终续聊。
+ * 逻辑键 ``proactive:{code}:chat:dept-{deptId}``；超阈后活跃键可为 ``…:r{n}``。
+ * 发话前经 ``/api/dept-groups/sticky/ensure`` 解析当前代际。
  */
 import { api } from '../../lib/tauri-api.js'
+import { gatewayJson } from '../../lib/gateway-json.js'
 import { normalizeChatToolPayloadToEntries } from '../../lib/chat-normalize.js'
 import { formatActivityLabelsFromToolCalls } from '../../lib/tool-display.js'
 import { deptChatSessionKey } from './dept-chat-session.js'
@@ -27,6 +29,7 @@ export function isLightweightDeptTurn(text: string): boolean {
   return /^(?:群聊回填验收\s+[\w-]+[：:]\s*)?(?:只|仅)回复[“「"][^”」"\n]{1,100}[”」"](?:[，,]不要查资料、调用工具、绘图或点名任何同事[。.]?)?[。.!！\s]*$/.test(t)
 }
 
+/** 逻辑键（gen0）。右栏/投影在 ensure 失败时应回落此键。 */
 export function deptMemberWorkSessionKey(deptId: string, agentCode: string): string {
   const code = String(agentCode || '').trim()
   const did = String(deptId || '')
@@ -36,6 +39,52 @@ export function deptMemberWorkSessionKey(deptId: string, agentCode: string): str
     .slice(0, 120)
   if (!code || !did) return ''
   return `proactive:${code}:chat:dept-${did}`
+}
+
+export type EnsuredDeptSticky = {
+  sessionKey: string
+  logicalKey: string
+  generation: number
+  rolledOver: boolean
+}
+
+/**
+ * 解析当前活跃 sticky（可触发超阈 rollover）。失败时回落逻辑键。
+ */
+export async function ensureDeptMemberWorkSessionKey(
+  deptId: string,
+  agentCode: string,
+  opts?: { maybeRollover?: boolean },
+): Promise<EnsuredDeptSticky> {
+  const logicalKey = deptMemberWorkSessionKey(deptId, agentCode)
+  if (!logicalKey) {
+    return { sessionKey: '', logicalKey: '', generation: 0, rolledOver: false }
+  }
+  try {
+    const res = (await gatewayJson('POST', '/api/dept-groups/sticky/ensure', {
+      dept_id: String(deptId || '').trim(),
+      agent_code: String(agentCode || '').trim(),
+      maybe_rollover: opts?.maybeRollover !== false,
+    })) as {
+      ok?: boolean
+      session_key?: string
+      logical_key?: string
+      generation?: number
+      rolled_over?: boolean
+    }
+    const sk = String(res?.session_key || '').trim()
+    if (sk) {
+      return {
+        sessionKey: sk,
+        logicalKey: String(res?.logical_key || logicalKey).trim() || logicalKey,
+        generation: Number(res?.generation) || 0,
+        rolledOver: !!res?.rolled_over,
+      }
+    }
+  } catch {
+    /* 后端未升级 / 网络失败 → 回落 gen0，行为与改造前一致 */
+  }
+  return { sessionKey: logicalKey, logicalKey, generation: 0, rolledOver: false }
 }
 
 function extractContentField(content: unknown): string {
@@ -144,6 +193,8 @@ export type DeptMemberWorkTurnOpts = {
   onDelta?: (text: string) => void
   /** 工具进行中一行摘要（群气泡「正在回复」下方 ticker） */
   onActivity?: (info: { kind: 'tool'; text: string }) => void
+  /** 解析出实际 sticky（含 :rN）后回调，供打断 abort 对齐 */
+  onSessionKey?: (sessionKey: string) => void
   signal?: { aborted?: boolean }
 }
 
@@ -184,8 +235,14 @@ export async function runDeptMemberWorkTurn(
 ): Promise<DeptMemberWorkTurnResult> {
   const code = String(opts.agentCode || '').trim()
   const deptId = String(opts.deptId || '').trim()
-  const sk = deptMemberWorkSessionKey(deptId, code)
+  const ensured = await ensureDeptMemberWorkSessionKey(deptId, code)
+  const sk = ensured.sessionKey
   if (!sk) throw new Error('缺少部门或员工')
+  try {
+    opts.onSessionKey?.(sk)
+  } catch {
+    /* optional */
+  }
 
   const roleName = String(opts.roleName || code).trim() || code
   const goal = String(opts.text || '').trim()
@@ -195,6 +252,8 @@ export async function runDeptMemberWorkTurn(
   const turnPerf: Record<string, any> = {
     sessionKey: sk, agentCode: code, startedAt: perfStartedAt,
     mode: isLightweightDeptTurn(goal) ? 'ask' : 'agent',
+    stickyGeneration: ensured.generation,
+    stickyRolledOver: ensured.rolledOver,
     stageMs: {}, historyReads: 0, historyRows: 0, historyReadMs: 0, statusReads: 0,
   }
   // Numeric diagnostics only: never retain a prompt, message body or credentials.
@@ -266,6 +325,8 @@ export async function runDeptMemberWorkTurn(
     dept_group_steward: stewardMode,
     // 花名册进系统提示（dept_group_im）；勿再塞进用户消息
     dept_group_roster: rosterNames,
+    dept_group_sticky_generation: ensured.generation,
+    dept_group_sticky_logical: ensured.logicalKey,
     ...roleRuntimePatch,
   }
 
@@ -334,9 +395,11 @@ export async function runDeptMemberWorkTurn(
     hints.push({
       kind: 'behavior',
       text:
-        '把该你说的说完即可。打招呼/报到不要再 @ 同事或小V；'
+        '本会话是本部门群聊的多轮 sticky：用户或同事再 @ 你是在接着聊，不是换场。'
+        + '先承接本会话上文与已交付内容，不要当成新开的独立对话。'
+        + '把该你说的说完即可。打招呼/报到不要再 @ 同事或小V；'
         + '只有本轮明确要推进的新活才 @，且不要重复点名已经出过面的人。'
-        + '同群说话优先正文 @；若用 employees.chat_send 会进对方群聊会话（不是 1:1 私聊）。'
+        + '同群说话优先正文 @；若用 employees.chat_send 会进对方同一条群聊 sticky（不是 1:1 私聊）。'
         + '禁止再用 dispatch / wake 开私有值班轮。'
         + '对用户说话用岗位名，不要写 agent_code / 内部编码。',
     })
@@ -430,11 +493,41 @@ export async function runDeptMemberWorkTurn(
     }
   })
 
+  // 插话打断：signal 变 true 时立刻 chatAbort，不能干等 chatSend/轮询结束
+  // （否则导演二次 @ / 用户换题时旧轮仍在跑工具）。
+  let abortWatchStop = false
+  const abortLiveRun = async () => {
+    try {
+      await api.chatAbort(sk, targetRunId || undefined, {
+        userInitiated: true,
+        skipRunIdle: true,
+      })
+    } catch {
+      /* best-effort */
+    }
+  }
+  const armAbortWatch = () => {
+    const tick = () => {
+      if (abortWatchStop) return
+      if (opts.signal?.aborted) {
+        void abortLiveRun()
+        return
+      }
+      window.setTimeout(tick, 200)
+    }
+    window.setTimeout(tick, 200)
+  }
+
   try {
     if (opts.signal?.aborted) return { text: '', handoffs: [] }
     markPerf('send_started')
+    armAbortWatch()
     const sent = await api.chatSend(sk, userText)
     markPerf('send_returned')
+    if (opts.signal?.aborted) {
+      await abortLiveRun()
+      return { text: String(finalText || collected || '').trim(), handoffs: [...handoffMap.values()] }
+    }
     turnPerf.awaitingV4 = !!sent?.awaitingV4
     if (sent?.ok === false) throw new Error(String(sent.error || '发送失败'))
     if (sent?.aborted) throw new Error('本轮回复已中断')
@@ -519,14 +612,7 @@ export async function runDeptMemberWorkTurn(
       await new Promise((resolve) => setTimeout(resolve, 750))
     }
     if (opts.signal?.aborted) {
-      try {
-        await api.chatAbort(sk, targetRunId || undefined, {
-          userInitiated: true,
-          skipRunIdle: true,
-        })
-      } catch {
-        /* best-effort stop */
-      }
+      await abortLiveRun()
     }
     markPerf('result_ready')
     return {
@@ -534,6 +620,7 @@ export async function runDeptMemberWorkTurn(
       handoffs: [...handoffMap.values()],
     }
   } finally {
+    abortWatchStop = true
     markPerf('finished')
     turnPerf.elapsedMs = Date.now() - perfStartedAt
     unsub?.()
