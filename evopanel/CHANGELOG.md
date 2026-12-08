@@ -6,6 +6,64 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/).
 
 ## [Unreleased]
 
+## [1.3.70] - 2026-12-07
+
+相对 **1.3.69**：修复正式包缺导出；浏览器切会话清空激活跟踪防串页。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.70.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **正式包构建**：重新导出 `resetBrowserStageSwitchTracking`
+- **浏览器串页**：切会话时清空上一激活 tab 跟踪
+
+### Changed
+
+- **浏览器面板 / 渠道注入 / UI 缩放**：面板与中途注入相关小修
+
+## [1.3.69] - 2026-12-06
+
+相对 **1.3.68**：修复正式包 Vite 构建；协作回执可注入会话水合上下文。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.69.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **正式包构建**：协作完成通知正确引用 agents 显示缓存路径
+- **协作完成 toast**：岗位显示名解析不再因错误路径失败
+
+### Changed
+
+- **会话水合**：工具轮次后注入待处理协作回执通知
+
+## [1.3.68] - 2026-12-05
+
+相对 **1.3.67**：工具别名纠偏；协作回调/完成通知；右栏 expand；事项与 V4 小修。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.68.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **工具别名**：`assets search` 等误名纠到真实工具并提示 action
+- **协作回调 / 完成通知**：回调与完成 toast 更稳
+- **右栏 expand**：`ui.show` 可按需撑开
+
+### Changed
+
+- **V4 / 事项 / 记忆提示**：时间线、事项页与读路径文案微调
+
+## [1.3.67] - 2026-12-04
+
+相对 **1.3.66**：V4 滚动锚点与视口诊断；资产 Hub 边缘读写。
+GitHub Release 说明见 scripts/maintainer/windows/release-notes/PRODUCT-NOTES-1.3.67.md；升级横幅见 scripts/maintainer/update/latest.json。
+
+### Fixed
+
+- **V4 滚动锚点**：投影/时间线更新时保留视口
+- **视口异常诊断**：异常检测与调试浮层信号更全
+- **资产 Hub**：读写边缘失败修正
+
+### Changed
+
+- **投影 store / 视口探针**：投影衔接与 tap 持久化用例
+
 ## [1.3.66] - 2026-12-04
 
 相对 **1.3.65**：协作续跑与任务通知；嵌入两阶段超时；V4 投影窗/内存压力；部门群列表缓存。

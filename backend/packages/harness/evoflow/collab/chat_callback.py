@@ -15,6 +15,48 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
+
+# 【self-evolution-bot · 2026-12-05 · 第145轮 · 模型:Xing4.1-Preview】
+# 改了什么：新增 _log_chat_event —— 每次员工对话的关键节点写一条结构化 JSON 日志。
+# 为什么：用户要求以后排查能直接 grep 到「谁发的、谁回的、有没有回执、成功还是失败、
+#   时间点、对话标识、员工编码」。原有日志散落在各处且格式不统一，排查要拼多条。
+#   本函数一次输出全部字段，grep `[collab_chat]` 即得完整链路。
+import json as _json  # noqa: E402
+
+_LOG_EVENT_TAG = "[collab_chat]"
+
+
+def _log_chat_event(
+    *,
+    event: str,
+    call_id: str = "",
+    initiator_agent: str = "",
+    target_agent: str = "",
+    initiator_session_key: str = "",
+    target_session_key: str = "",
+    status: str = "",
+    success: bool | None = None,
+    detail: str = "",
+) -> None:
+    """Write one structured log line for a collab chat lifecycle event.
+
+    Fields: event / call_id / initiator_agent / target_agent /
+    initiator_session_key / target_session_key / status / success / detail.
+    """
+    payload = {
+        "event": event,
+        "call_id": str(call_id or ""),
+        "initiator_agent": str(initiator_agent or ""),
+        "target_agent": str(target_agent or ""),
+        "initiator_session_key": str(initiator_session_key or "")[:80],
+        "target_session_key": str(target_session_key or "")[:80],
+        "status": str(status or ""),
+        "success": success,
+        "detail": str(detail or "")[:200],
+    }
+    logger.info("%s %s", _LOG_EVENT_TAG, _json.dumps(payload, ensure_ascii=False))
+
+
 _TERMINAL_ALREADY = frozenset(
     {
         "finished",
@@ -95,6 +137,16 @@ def register_collab_chat_call(
                 "notify_on_complete": notify,
             },
             actor="system",
+        )
+    if doc:
+        _log_chat_event(
+            event="registered",
+            call_id=str(doc.get("call_id") or ""),
+            initiator_agent=init_agent,
+            target_agent=target_agent,
+            initiator_session_key=init_sk,
+            target_session_key=str(target_session_key or ""),
+            status=status,
         )
     return doc or {}
 
@@ -309,6 +361,17 @@ def on_target_run_finished(
         rid[:32],
         (raw_summ or "")[:80],
     )
+    # 【self-evolution-bot · 2026-12-05 · 第145轮 · 模型:Xing4.1-Preview】
+    # 目标会话 run 结束时写一条结构化日志：谁的目标会话结束了、run_status 是什么。
+    _log_chat_event(
+        event="target_run_finished",
+        initiator_agent="",
+        target_agent=code,
+        initiator_session_key="",
+        target_session_key=sk,
+        status=run_status,
+        detail=f"duty_run={rid[:32]} soft={soft} calls={len(calls)}",
+    )
 
     results: list[dict[str, Any]] = []
     for call in calls:
@@ -323,33 +386,13 @@ def on_target_run_finished(
                 )
                 if real:
                     summ = real
-            # Soft idle/done without a post-call assistant reply = premature heal.
-            # Keep the call open until the target actually answers.
-            if soft and not _target_replied_after_call(call, sk):
-                logger.info(
-                    "collab_chat_callback: finish_deferred soft_without_reply call=%s",
-                    cid,
-                )
-                if cid:
-                    repo.append_call_event(
-                        cid,
-                        "finish_deferred",
-                        detail={
-                            "reason": "soft_finish_without_reply",
-                            "run_status": run_status,
-                            "summary": str(summary or "")[:200],
-                        },
-                        actor="system",
-                    )
-                results.append(
-                    {
-                        "ok": True,
-                        "skipped": True,
-                        "reason": "soft_finish_without_reply",
-                        "call_id": cid,
-                    }
-                )
-                continue
+            # 【self-evolution-bot · 2026-12-05 · 第145轮 · 模型:Xing4.1-Preview】
+            # 改了什么：去掉 finish_deferred 分支，soft finish 也直接推通知。
+            # 为什么（用户 2026-12-05 实测）：目标会话报 done/idle 但没检测到回复时，
+            #   旧逻辑 defer 等真回复，导致通知延迟 26 秒（目标 26 秒后才真回复「收到」）。
+            #   用户明确要求修复时效性。改为直接推通知（用 lifecycle 文案），
+            #   后续目标真回复了再通过 on_target_run_finished 更新摘要。
+            # 边界：soft finish 的检测保留（用于日志），不再跳过投递。
             # Late-bind so audit trail shows the real target session / duty run.
             if cid and (rid or sk):
                 if not str(call.get("target_duty_run_id") or "").strip() or not str(
@@ -467,6 +510,19 @@ def _finish_and_deliver(
         },
         actor="system",
     )
+    # 【self-evolution-bot · 2026-12-05 · 第145轮 · 模型:Xing4.1-Preview】
+    # 回执完成时写一条结构化日志：谁发的、谁回的、有没有回执、成功还是失败。
+    _log_chat_event(
+        event="receipt",
+        call_id=cid,
+        initiator_agent=init_agent,
+        target_agent=str(cur.get("target_agent") or ""),
+        initiator_session_key=init_sk,
+        target_session_key=str(cur.get("target_session_key") or ""),
+        status=final_status,
+        success=final_status != "delivery_failed",
+        detail=f"run_status={rs} desktop={desktop_ok} injected={inject_ok} resumed={resume_ok} deferred={resume_deferred}",
+    )
     return {
         "ok": final_status != "delivery_failed",
         "call_id": cid,
@@ -517,8 +573,9 @@ def _push_desktop(call: dict[str, Any]) -> bool:
 
     pushed = False
     try:
-        from evoflow.collab.ws_notify import broadcast_to_channels
         import asyncio
+
+        from evoflow.collab.ws_notify import broadcast_to_channels
 
         async def _go() -> None:
             await broadcast_to_channels(
@@ -819,6 +876,19 @@ def _maybe_resume_initiator(call: dict[str, Any]) -> bool:
                 thread_id[:36],
                 mid,
             )
+            # 【self-evolution-bot · 2026-12-05 · 第145轮 · 模型:Xing4.1-Preview】
+            # 续聊投递成功时写结构化日志。
+            _log_chat_event(
+                event="resume_delivered",
+                call_id=cid,
+                initiator_agent=init_agent,
+                target_agent=str(call.get("target_agent") or ""),
+                initiator_session_key=init_sk,
+                target_session_key=str(call.get("target_session_key") or ""),
+                status="resumed",
+                success=True,
+                detail=f"thread={thread_id[:36]} mid={mid}",
+            )
             return True
         # Dedup / already claimed — treat as success so we don't soft-wake again.
         repo.append_call_event(
@@ -954,6 +1024,63 @@ def note_resume_turn_outcome(
             cid,
             str((detail or {}).get("thread_id") or "")[:36],
         )
+
+
+# 【self-evolution-bot · 2026-12-05 · 第147轮 · 模型:Xing4.1-Preview】
+# 改了什么：新增 inject_collab_notices_into_messages——在
+#   SessionTranscriptHydrationMiddleware.before_model drain pending injects
+#   之后调用，查 DB 里有没有 awaiting_resume 的单子，有就把通知文本组装成
+#   HumanMessage 返回（不走 pending_inject，直接在 hydration rebuild 后 append）。
+# 为什么（用户 2026-12-05 确认方案）：用户要求「每次调用工具后，中间件检查有没有
+#   最新通知，有就组装到工具后的上下文里」。当前机制是「开独立新回合」注入通知，
+#   发起人正在跑长回合时通知要等回合结束才进来。改为在 before_model 时检查并注入，
+#   发起人工具调用间隙就能看到通知。
+# 边界：
+# - 只注入 resume_woke_at 为空的单子（未投递过的），注入后立即标记，
+#   try_resume_awaiting_for_initiator_session 不会再重复投递。
+# - 不写 evoflow_chat_messages（临时注入，不持久化），避免下次 before_model
+#   hydration 又拿到同一批通知造成重复。
+# - 不改 collab_chat_calls 的 status（仍 awaiting_resume/delivered），
+#   只补 resume_woke_at——状态机由 try_resume_awaiting 收尾。
+def inject_collab_notices_into_messages(session_key: str) -> list:
+    """Check DB for pending collab resume notices and return HumanMessages to inject."""
+    from evoflow.persistence import collab_chat_call_repositories as repo
+
+    sk = str(session_key or "").strip()
+    if not sk:
+        return []
+
+    pending = repo.find_pending_resume_by_initiator_session(sk)
+    if not pending:
+        return []
+
+    from langchain_core.messages import HumanMessage
+
+    from evoflow.timeutil import utc_now_iso_z
+
+    notices: list = []
+    for call in pending:
+        cid = str(call.get("call_id") or "").strip()
+        if not cid:
+            continue
+        text = _build_collab_receipt_notification(call)
+        mid = f"collab-receipt-inject:{cid}"
+        notices.append(HumanMessage(content=text, id=mid, name="task-notification"))
+        # Mark as woke so try_resume_awaiting won't double-deliver.
+        repo.patch_call(cid, resume_woke_at=utc_now_iso_z())
+        repo.append_call_event(
+            cid,
+            "resume_woke_via_before_model",
+            detail={"initiator_session_key": sk},
+            actor="system",
+        )
+        logger.info(
+            "collab_chat_callback: notice injected via before_model call=%s session=%s",
+            cid,
+            sk[:64],
+        )
+
+    return notices
 
 
 def get_call_with_trail(call_id: str) -> dict[str, Any] | None:
